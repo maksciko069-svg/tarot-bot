@@ -187,7 +187,7 @@ bot.on('contact', async (ctx) => {
     `Выберите предпочтительный способ оплаты:`,
     Markup.inlineKeyboard([
       [btn('⭐ 15 Telegram Stars', 'c:stars')],
-      [btn('💵 20 грн', 'c:u ah'.replace(' ', ''))],
+      btn('💵 20 грн', 'c:' + 'uah'),
     ])
   );
 });
