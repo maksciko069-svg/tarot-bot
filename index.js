@@ -139,30 +139,78 @@ bot.action(/^t:([^:]+)$/, async (ctx) => {
 // Админ-панель
 admin.register(bot);
 
-// Имя клиента
-bot.on('text', (ctx) => {
-  if (ctx.session.step !== 'name') {
-    return ctx.reply('Воспользуйтесь меню. Отмена: /cancel', menu);
-  }
+// Переход к вводу контакта
+async function askPayment(ctx) {
+  const state = ctx.session;
 
-  const name = ctx.message.text.trim();
+  const service = await q(
+    db.from('services')
+      .select('*')
+      .eq('id', state.serviceId)
+      .single()
+  );
 
-  if (name.length < 2 || name.length > 50) {
-    return ctx.reply('Имя: от 2 до 50 символов.');
-  }
-
-  ctx.session.name = name;
-  ctx.session.step = 'contact';
+  state.step = 'confirm';
 
   return ctx.reply(
-    'Отправьте свой контакт кнопкой ниже.',
-    Markup.keyboard([
-      [Markup.button.contactRequest('📱 Поделиться контактом')],
-    ]).resize().oneTime()
+    `Услуга: ${service.name}\nВыберите предпочтительный способ оплаты:`,
+    Markup.inlineKeyboard([
+      [btn('⭐ 15 Telegram Stars', 'c:stars')],
+      [btn('💵 20 грн', 'c:' + 'uah')],
+    ])
   );
+}
+
+// Имя и контакт клиента
+bot.on('text', async (ctx) => {
+  const state = ctx.session;
+  const value = ctx.message.text.trim();
+
+  if (state.step === 'name') {
+    if (value.length < 2 || value.length > 50) {
+      return ctx.reply('Имя: от 2 до 50 символов.');
+    }
+
+    state.name = value;
+    state.step = 'contact';
+
+    return ctx.reply(
+      'Укажите номер телефона или Telegram username.\n\n' +
+      'Например: +380XXXXXXXXX или @username.\n' +
+      'Можно также поделиться контактом кнопкой ниже.',
+      Markup.keyboard([
+        [Markup.button.contactRequest('📱 Поделиться контактом')],
+      ]).resize().oneTime()
+    );
+  }
+
+  if (state.step === 'contact') {
+    const phone = value.replace(/[\s()-]/g, '');
+    const digits = phone.replace(/\D/g, '');
+
+    if (/^@?[a-zA-Z][a-zA-Z0-9_]{4,31}$/.test(value)) {
+      state.telegramUsername = value.startsWith('@')
+        ? value.slice(1)
+        : value;
+
+      state.phone = null;
+    } else if (/^\+?\d[\d\s()-]*$/.test(value) &&
+               digits.length >= 7 && digits.length <= 15) {
+      state.phone = value;
+      state.telegramUsername = ctx.from.username || null;
+    } else {
+      return ctx.reply(
+        'Введите корректный номер телефона или Telegram username, например @username.'
+      );
+    }
+
+    return askPayment(ctx);
+  }
+
+  return ctx.reply('Воспользуйтесь меню. Отмена: /cancel', menu);
 });
 
-// Контакт клиента
+// Если клиент поделился контактом кнопкой
 bot.on('contact', async (ctx) => {
   if (ctx.session.step !== 'contact') return;
 
@@ -173,23 +221,9 @@ bot.on('contact', async (ctx) => {
   }
 
   ctx.session.phone = contact.phone_number;
-  ctx.session.step = 'confirm';
+  ctx.session.telegramUsername = ctx.from.username || null;
 
-  const service = await q(
-    db.from('services')
-      .select('*')
-      .eq('id', ctx.session.serviceId)
-      .single()
-  );
-
-  return ctx.reply(
-    `Услуга: ${service.name}\n` +
-    `Выберите предпочтительный способ оплаты:`,
-    Markup.inlineKeyboard([
-      [btn('⭐ 15 Telegram Stars', 'c:stars')],
-      btn('💵 20 грн', 'c:' + 'uah'),
-    ])
-  );
+  return askPayment(ctx);
 });
 
 // Создание заявки
@@ -229,9 +263,9 @@ bot.action(/^c:(uah|stars)$/, async (ctx) => {
     .from('bookings')
     .insert({
       telegram_user_id: ctx.from.id,
-      telegram_username: ctx.from.username || null,
+      telegram_username: state.telegramUsername || null,
       client_name: state.name,
-      phone: state.phone,
+      phone: state.phone || null,
       service_id: service.id,
       slot_id: slot.id,
       payment_method: method,
