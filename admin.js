@@ -16,7 +16,6 @@ async function adminOnly(ctx, next) {
 
 function orderButtons(b) {
   const rows = [];
-
   const row = [];
 
   if (b.booking_status === 'pending') {
@@ -27,15 +26,14 @@ function orderButtons(b) {
     row.push(btn('❌ Отклонить', `a:no:${b.id}`));
   }
 
-  if (row.length) rows.push(row);
-
   if (
     b.booking_status !== 'rejected' &&
-    b.payment_method === 'uah' &&
     b.payment_status === 'unpaid'
   ) {
     rows.push([btn('💰 Отметить оплату', `a:paid:${b.id}`)]);
   }
+
+  if (row.length) rows.unshift(row);
 
   return Markup.inlineKeyboard(rows);
 }
@@ -84,7 +82,7 @@ function register(bot) {
     }
   });
 
-  // Принять, отклонить или отметить оплату
+  // Принять, отклонить, отметить оплату
   bot.action(/^a:(ok|no|paid):([^:]+)$/, adminOnly, async (ctx) => {
     const [, action, id] = ctx.match;
 
@@ -104,7 +102,6 @@ function register(bot) {
       query = db.from('bookings')
         .update({ payment_status: 'paid' })
         .eq('id', id)
-        .eq('payment_method', 'uah')
         .eq('payment_status', 'unpaid')
         .neq('booking_status', 'rejected');
     }
@@ -118,30 +115,6 @@ function register(bot) {
     let b = await getBooking(id);
 
     if (action === 'no') {
-      if (b.payment_status === 'paid' && b.payment_method === 'stars') {
-        if (!b.telegram_payment_charge_id) {
-          await ctx.reply(`Не найден Charge ID для возврата Stars по заказу №${b.id}.`);
-        } else {
-          try {
-            await ctx.telegram.callApi('refundStarPayment', {
-              user_id: b.telegram_user_id,
-              telegram_payment_charge_id: b.telegram_payment_charge_id,
-            });
-
-            await q(
-              db.from('bookings')
-                .update({ payment_status: 'refunded' })
-                .eq('id', b.id)
-            );
-          } catch (e) {
-            console.error('Ошибка возврата Stars:', e.message);
-            await ctx.reply(`Не удалось вернуть Stars по заказу №${b.id}.`);
-          }
-        }
-      } else if (b.payment_status === 'paid' && b.payment_method === 'uah') {
-        await ctx.reply(`Заказ №${b.id} был оплачен гривнами. Деньги нужно вернуть вручную.`);
-      }
-
       await q(
         db.from('availability_slots')
           .update({ status: 'available' })
