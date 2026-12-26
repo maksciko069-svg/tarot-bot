@@ -1,7 +1,7 @@
 
 const { Telegraf, Markup, session } = require('telegraf');
 const {
-  db, q, fmt, futureSlots, card, adminCard, money, getBooking,
+  db, q, fmt, futureSlots, card, adminCard, getBooking,
 } = require('./db');
 const admin = require('./admin');
 
@@ -16,6 +16,7 @@ const menu = Markup.keyboard([
 bot.use((ctx, next) =>
   ctx.chat && ctx.chat.type !== 'private' ? undefined : next()
 );
+
 bot.use(session({ defaultSession: () => ({}) }));
 
 const home = (ctx, text) => {
@@ -25,15 +26,7 @@ const home = (ctx, text) => {
 
 bot.start((ctx) => home(ctx, '🔮 Добро пожаловать! Выберите действие:'));
 
-bot.command('cancel', (ctx) => home(ctx, 'Отменено.'));
-
-bot.command('terms', (ctx) =>
-  ctx.reply('Расклады носят развлекательный характер. Если заказ отклонён, оплата возвращается.')
-);
-
-bot.command('paysupport', (ctx) =>
-  ctx.reply('По вопросам оплаты напишите: /support ваш вопрос')
-);
+bot.command('cancel', (ctx) => home(ctx, 'Запись отменена.'));
 
 bot.command('support', async (ctx) => {
   const text = ctx.message.text.replace(/^\/support(@\w+)?\s*/, '');
@@ -41,7 +34,7 @@ bot.command('support', async (ctx) => {
 
   await ctx.telegram.sendMessage(
     ADMIN_ID,
-    `Вопрос от ${ctx.from.id} @${ctx.from.username || '-'}:\n${text.slice(0, 3000)}`
+    `Вопрос от ${ctx.from.id}:\n${text.slice(0, 3000)}`
   );
 
   return ctx.reply('Сообщение отправлено.');
@@ -64,7 +57,7 @@ bot.hears('📝 Записаться', async (ctx) => {
     'Выберите услугу:',
     Markup.inlineKeyboard(
       services.map((s) => [
-        btn(`${s.name}: ${s.price_uah} грн / ${s.price_stars} ⭐`, `s:${s.id}`),
+        btn(`${s.name} — ${s.price_uah} грн / ${s.price_stars} ⭐`, `s:${s.id}`),
       ])
     )
   );
@@ -76,7 +69,7 @@ bot.hears('📋 Мои записи', async (ctx) => {
 
   const list = await q(
     db.from('bookings')
-      .select('id, payment_status, booking_status')
+      .select('id')
       .eq('telegram_user_id', ctx.from.id)
       .order('created_at', { ascending: false })
       .limit(10)
@@ -86,18 +79,7 @@ bot.hears('📋 Мои записи', async (ctx) => {
 
   for (const item of list) {
     const b = await getBooking(item.id);
-    if (!b) continue;
-
-    const canPay =
-      b.booking_status !== 'rejected' &&
-      b.payment_status === 'unpaid';
-
-    await ctx.reply(
-      card(b),
-      canPay
-        ? Markup.inlineKeyboard([btn('💳 Оплатить', `pay:${b.id}`)])
-        : undefined
-    );
+    if (b) await ctx.reply(card(b));
   }
 });
 
@@ -154,7 +136,7 @@ bot.action(/^t:([^:]+)$/, async (ctx) => {
   return ctx.reply('Как вас зовут?', Markup.removeKeyboard());
 });
 
-// Админ-обработчики
+// Админ-панель
 admin.register(bot);
 
 // Имя клиента
@@ -200,62 +182,24 @@ bot.on('contact', async (ctx) => {
       .single()
   );
 
-  await ctx.reply('Контакт получен.', menu);
-
   return ctx.reply(
-    `Подтвердите заказ: ${service.name}.\nВыберите способ оплаты:`,
+    `Услуга: ${service.name}\n` +
+    `Выберите предпочтительный способ оплаты:`,
     Markup.inlineKeyboard([
-      [
-        btn(`${service.price_uah} грн`, 'c: uah'.replace(' ', '')),
-        btn(`${service.price_stars} ⭐`, 'c:stars'),
-      ],
+      [btn('⭐ 15 Telegram Stars', 'c:stars')],
+      [btn('💵 20 грн', 'c:u ah'.replace(' ', ''))],
     ])
   );
 });
 
-// Отправка счёта или реквизитов
-async function requestPayment(ctx, booking) {
-  const b = await getBooking(booking.id);
-  if (!b) return ctx.reply('Запись не найдена.');
-
-  if (b.payment_method === 'uah') {
-    return ctx.reply(
-      `К оплате ${money(b)}.\n` +
-      `${process.env.PAYMENT_DETAILS || 'Реквизиты пришлёт администратор.'}\n` +
-      `Комментарий к платежу: заказ №${b.id}`
-    );
-  }
-
-  return ctx.replyWithInvoice({
-    title: `Расклад Таро №${b.id}`,
-    description: `Запись на ${fmt(b.availability_slots.starts_at)}`,
-    payload: String(b.id),
-    provider_token: '',
-    currency: 'XTR',
-    prices: [{ label: 'Расклад', amount: b.amount }],
-  });
-}
-
-// Создание записи
+// Создание заявки
 bot.action(/^c:(uah|stars)$/, async (ctx) => {
   await ctx.answerCbQuery();
 
   const state = ctx.session;
   if (state.step !== 'confirm') return;
 
-  ctx.session = {};
-
-  const active = await q(
-    db.from('bookings')
-      .select('id, availability_slots!inner(starts_at)')
-      .eq('telegram_user_id', ctx.from.id)
-      .neq('booking_status', 'rejected')
-      .gt('availability_slots.starts_at', new Date().toISOString())
-  );
-
-  if (active.length >= 3) {
-    return ctx.reply('Можно иметь не более 3 активных записей.', menu);
-  }
+  const method = ctx.match[1];
 
   const service = await q(
     db.from('services')
@@ -264,7 +208,7 @@ bot.action(/^c:(uah|stars)$/, async (ctx) => {
       .single()
   );
 
-  // Бронируем слот только если он ещё свободен
+  // Проверяем, свободен ли слот
   const { data: slot, error: slotError } = await db
     .from('availability_slots')
     .update({ status: 'booked' })
@@ -277,10 +221,9 @@ bot.action(/^c:(uah|stars)$/, async (ctx) => {
   if (slotError) throw slotError;
 
   if (!slot) {
-    return ctx.reply('Это время уже заняли. Выберите другое.', menu);
+    ctx.session = {};
+    return home(ctx, 'Это время уже заняли. Начните запись заново.');
   }
-
-  const method = ctx.match[1];
 
   const { data: b, error } = await db
     .from('bookings')
@@ -304,132 +247,24 @@ bot.action(/^c:(uah|stars)$/, async (ctx) => {
       .update({ status: 'available' })
       .eq('id', slot.id);
 
-    if (error.code === '23505') {
-      return ctx.reply('Это время только что заняли.', menu);
-    }
-
     throw error;
   }
 
+  ctx.session = {};
+
   const fullBooking = await getBooking(b.id);
 
-  await ctx.reply(`Заказ создан!\n\n${card(fullBooking)}`, menu);
+  await ctx.reply(
+    `Заявка отправлена!\n\n${card(fullBooking)}\n\n` +
+    'Администратор свяжется с вами для подтверждения записи и оплаты.',
+    menu
+  );
 
   await ctx.telegram.sendMessage(
     ADMIN_ID,
-    `🆕 ${adminCard(fullBooking)}`,
+    `🆕 Новая заявка!\n\n${adminCard(fullBooking)}`,
     admin.orderButtons(fullBooking)
   ).catch((e) => console.error(e.message));
-
-  return requestPayment(ctx, fullBooking);
-});
-
-// Проверка принадлежности записи клиенту
-async function ownBooking(id, userId) {
-  return q(
-    db.from('bookings')
-      .select('id')
-      .eq('id', id)
-      .eq('telegram_user_id', userId)
-      .maybeSingle()
-  );
-}
-
-// Повторная оплата
-bot.action(/^pay:([^:]+)$/, async (ctx) => {
-  await ctx.answerCbQuery();
-
-  const own = await ownBooking(ctx.match[1], ctx.from.id);
-  if (!own) return ctx.reply('Запись не найдена.');
-
-  const b = await getBooking(own.id);
-
-  if (
-    !b ||
-    b.booking_status === 'rejected' ||
-    b.payment_status !== 'unpaid'
-  ) {
-    return ctx.reply('Оплата недоступна.');
-  }
-
-  return requestPayment(ctx, b);
-});
-
-// Проверка оплаты Stars перед списанием
-bot.on('pre_checkout_query', async (ctx) => {
-  const p = ctx.preCheckoutQuery;
-
-  const own = await ownBooking(p.invoice_payload, ctx.from.id);
-  const b = own ? await getBooking(own.id) : null;
-
-  const ok =
-    !!b &&
-    b.booking_status !== 'rejected' &&
-    b.payment_status === 'unpaid' &&
-    b.payment_method === 'stars' &&
-    p.currency === 'XTR' &&
-    p.total_amount === b.amount;
-
-  return ctx.answerPreCheckoutQuery(
-    ok,
-    ok ? undefined : 'Этот счёт больше не действует'
-  );
-});
-
-// Успешная оплата Stars
-bot.on('successful_payment', async (ctx) => {
-  const pay = ctx.message.successful_payment;
-
-  const own = await ownBooking(pay.invoice_payload, ctx.from.id);
-  const b = own ? await getBooking(own.id) : null;
-
-  if (
-    !b ||
-    b.booking_status === 'rejected' ||
-    b.payment_status !== 'unpaid' ||
-    b.payment_method !== 'stars' ||
-    b.amount !== pay.total_amount
-  ) {
-    await ctx.telegram.callApi('refundStarPayment', {
-      user_id: ctx.from.id,
-      telegram_payment_charge_id: pay.telegram_payment_charge_id,
-    });
-
-    return ctx.reply('Заказ недоступен. Stars возвращены.');
-  }
-
-  const { data: updated, error } = await db
-    .from('bookings')
-    .update({
-      payment_status: 'paid',
-      telegram_payment_charge_id: pay.telegram_payment_charge_id,
-    })
-    .eq('id', b.id)
-    .eq('payment_status', 'unpaid')
-    .neq('booking_status', 'rejected')
-    .select()
-    .maybeSingle();
-
-  if (error) throw error;
-
-  if (!updated) {
-    await ctx.telegram.callApi('refundStarPayment', {
-      user_id: ctx.from.id,
-      telegram_payment_charge_id: pay.telegram_payment_charge_id,
-    });
-
-    return ctx.reply('Заказ уже изменён. Stars возвращены.');
-  }
-
-  const fullBooking = await getBooking(b.id);
-
-  await ctx.reply('Оплата получена ⭐', menu);
-
-  await ctx.telegram.sendMessage(
-    ADMIN_ID,
-    `💰 ${adminCard(fullBooking)}`,
-    admin.orderButtons(fullBooking)
-  );
 });
 
 bot.catch((err, ctx) => {
